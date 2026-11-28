@@ -1,9 +1,12 @@
-"""GWVSA 7.2 port for PEPE/USD. PAPER ONLY: public data, no keys, no orders.
+"""Modified GWVSA 7.2 for PEPE/USD. PAPER ONLY: public data, no keys, no orders.
 
-Ports the Pine script's DEFAULT settings (Original frequency, balanced mode,
-trend continuation only, breakout or retest, 2R fixed target, no partials).
-Visuals, alerts and optional switches are not ported. Not yet verified
-against TradingView's trade list.
+This is NOT the original strategy word for word. Changes:
+ - $2,000 balance; position sized to lose about $30, target about $80 net
+ - stop buffer 1.0 ATR (was 0.5)
+ - skip stops smaller than the round-trip cost
+ - no new trades after losing $60 in a UTC day
+ - skip dead (low volume) or tight-range markets
+ - More trades mode: 4h trend, Wyckoff phase and target room are not required
 """
 import json
 import urllib.request
@@ -13,10 +16,16 @@ from datetime import datetime, timezone
 PAIR = "PEPEUSD"
 INTERVAL = 15              # chart minutes
 HTF = 240
-CAPITAL = 2000.0          # same as the Pine script
-RISK_PCT = 0.01
-COST_RESERVE = 0.0005      # used for position sizing
-TICK = 0.000000001         # 1 tick slippage on market and stop fills
+CAPITAL = 2000.0
+LOSS_USD = 30.0
+WIN_USD = 80.0
+FEE = 0.004                # per side
+SLIP = 0.0015              # per side, market and stop fills
+STOP_BUFFER_ATR = 1.0
+DAILY_LOSS_LIMIT = 60.0
+DEAD_VOLUME = 0.7          # last 20 candles vs last 100
+TIGHT_RANGE_ATR = 3.0      # 20-candle high-low range
+TICK = 0.000000001
 WARMUP = 100
 
 
@@ -63,7 +72,16 @@ def htf_bias(bars):
     return out
 
 
-def simulate(bars, htf, commission):
+def target_price(entry, d, qty):
+    """Price at which the net profit after both fees equals WIN_USD."""
+    return (entry * (1 + d * FEE) + d * WIN_USD / qty) / (1 - d * FEE)
+
+
+def utc_day(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).date()
+
+
+def simulate(bars, htf, more):
     tr = [b["h"] - b["l"] if i == 0 else max(
         b["h"] - b["l"], abs(b["h"] - bars[i - 1]["c"]),
         abs(b["l"] - bars[i - 1]["c"])) for i, b in enumerate(bars)]
@@ -87,12 +105,14 @@ def simulate(bars, htf, commission):
     pos = order = None
     close_next = False
     equity, trades, stats = CAPITAL, [], Counter()
+    daily = Counter()
 
     def close_trade(price, reason, when):
         nonlocal equity, pos
         d, q = pos["d"], pos["qty"]
-        pnl = d * (price - pos["entry"]) * q - commission * q * (price + pos["entry"])
+        pnl = d * (price - pos["entry"]) * q - FEE * q * (price + pos["entry"])
         equity += pnl
+        daily[utc_day(when)] += pnl
         trades.append(dict(side="LONG" if d == 1 else "SHORT", entry=pos["entry"],
                            exit=price, pnl=round(pnl, 2), reason=reason, time=when))
         pos = None
@@ -103,24 +123,25 @@ def simulate(bars, htf, commission):
 
         # ---- fills from orders placed on earlier bars ----
         if close_next and pos:
-            close_trade(o - pos["d"] * TICK, pos["exit_reason"], b["t"])
+            close_trade(o * (1 - pos["d"] * SLIP), pos["exit_reason"], b["t"])
             closed_now = True
         close_next = False
         if order:
-            pos = dict(order, entry=o + order["d"] * TICK)
+            pos = dict(order, entry=o * (1 + order["d"] * SLIP))
+            pos["target"] = target_price(pos["entry"], pos["d"], pos["qty"])
             order, just_filled = None, True
         if pos:
             d, stop, target = pos["d"], pos["stop"], pos["target"]
             path = [o, h, l, c] if h - o < o - l else [o, l, h, c]
             fill = None
             if d * (o - stop) <= 0:
-                fill = (o - d * TICK, "stop")
+                fill = (o * (1 - d * SLIP), "stop")
             elif d * (o - target) >= 0:
                 fill = (o, "target")
             else:
                 for point in path[1:]:
                     if d * (point - stop) <= 0:
-                        fill = (stop - d * TICK, "stop")
+                        fill = (stop * (1 - d * SLIP), "stop")
                         break
                     if d * (point - target) >= 0:
                         fill = (target, "target")
@@ -128,11 +149,6 @@ def simulate(bars, htf, commission):
             if fill:
                 close_trade(*fill, b["t"])
                 closed_now = True
-        if pos and just_filled:  # re-anchor 2R after the observed fill
-            risk = pos["d"] * (pos["entry"] - pos["stop"])
-            if risk > 0:
-                pos["target"] = pos["entry"] + pos["d"] * risk * 2
-
         if i == 0:
             continue
 
@@ -299,7 +315,7 @@ def simulate(bars, htf, commission):
             level, broken = (top, top_broken) if d == 1 else (bottom, bottom_broken)
             qualified[d] = bool(
                 usable and cont and vol_ok[d] and (background[d] or was[d]) and loc[d]
-                and bias == d and phase in phases and s >= 7
+                and (more or (bias == d and phase in phases)) and s >= 7
                 and level is not None and not broken)
             stats["VSA patterns"] += bool(pattern)
             stats["qualified setups"] += qualified[d]
@@ -311,9 +327,9 @@ def simulate(bars, htf, commission):
             old = pending[d]
             if old is None or (trigger != old["trigger"] and score[d] >= old["score"]):
                 if d == 1:
-                    stop = (min(l, sw_lo) if sw_lo is not None else l) - 0.5 * atr
+                    stop = (min(l, sw_lo) if sw_lo is not None else l) - STOP_BUFFER_ATR * atr
                 else:
-                    stop = (max(h, sw_hi) if sw_hi is not None else h) + 0.5 * atr
+                    stop = (max(h, sw_hi) if sw_hi is not None else h) + STOP_BUFFER_ATR * atr
                 pending[d] = dict(trigger=trigger, stop=stop, bar=i, score=score[d],
                                   break_bar=None, strong=False)
 
@@ -351,17 +367,31 @@ def simulate(bars, htf, commission):
             past = bars[max(0, i - 100):i]
             wall = max(x["h"] for x in past) if d == 1 else min(x["l"] for x in past)
             room = d * (wall - c) <= 0 or d * (wall - c) >= risk
-            gates[d] = bool(risk_ok[d] and (s["strong"] or retest) and room)
+            wide_enough = risk / c >= 2 * (FEE + SLIP)
+            recent = bars[i - 19:i + 1]
+            volume_20 = sum(x["v"] for x in recent) / 20
+            long_vols = [x["v"] for x in bars[max(0, i - 99):i + 1]]
+            span = max(x["h"] for x in recent) - min(x["l"] for x in recent)
+            alive = (volume_20 >= DEAD_VOLUME * sum(long_vols) / len(long_vols)
+                     and span >= TIGHT_RANGE_ATR * atr)
+            setup_ok = bool(risk_ok[d] and (s["strong"] or retest) and (more or room))
+            stats["skipped: stop too tight"] += setup_ok and not wide_enough
+            stats["skipped: dead market"] += setup_ok and wide_enough and not alive
+            gates[d] = setup_ok and wide_enough and alive
 
-        if pos is None and not closed_now:
+        # the order fills next candle, so the limit uses that day's losses
+        day_blocked = daily[utc_day(b["t"] + INTERVAL * 60)] <= -DAILY_LOSS_LIMIT
+        if pos is None and not closed_now and not day_blocked:
             for d in (1, -1):
                 if gates[d] and not gates[-d]:
                     stop = pending[d]["stop"]
-                    per_unit = abs(c - stop) + c * COST_RESERVE * 2
-                    qty = min(equity * RISK_PCT / per_unit, equity / c)
-                    qty = int(qty / 0.0001) * 0.0001
-                    if qty >= 0.0001:
-                        order = dict(d=d, qty=qty, stop=stop, target=c + (c - stop) * 2)
+                    entry = c * (1 + d * SLIP)
+                    exit_at_stop = stop * (1 - d * SLIP)
+                    per_unit = abs(entry - exit_at_stop) + FEE * (entry + exit_at_stop)
+                    qty = min(LOSS_USD / per_unit, equity / entry)
+                    target = target_price(entry, d, qty) if qty > 0 else 0
+                    if qty > 0 and target > 0:
+                        order = dict(d=d, qty=qty, stop=stop, target=target)
                         pending = {1: None, -1: None}
                         stats["orders"] += 1
                     break
@@ -389,7 +419,8 @@ def report(label, result):
         print(f"Win rate {100 * len(wins) / len(trades):.1f}%")
     if sum(losses):
         print(f"Profit factor {sum(wins) / sum(losses):.2f}")
-    for name in ("VSA patterns", "qualified setups", "trigger breaks", "orders"):
+    for name in ("VSA patterns", "qualified setups", "trigger breaks",
+                 "skipped: stop too tight", "skipped: dead market", "orders"):
         print(f"  {name}: {stats[name]}")
     for t in trades[-10:]:
         when = datetime.fromtimestamp(t["time"], timezone.utc).strftime("%m-%d %H:%M")
@@ -402,11 +433,13 @@ def report(label, result):
 
 if __name__ == "__main__":
     bars, htf = fetch(INTERVAL), fetch(HTF)
-    print(f"GWVSA 7.2 | {PAIR} {INTERVAL}m | PAPER ONLY | candles: {len(bars)}")
+    days = max(len(bars) - WARMUP, 1) * INTERVAL / 1440
+    print(f"Modified GWVSA | {PAIR} {INTERVAL}m | PAPER ONLY | days tested: {days:.1f}")
     results = {}
-    for label, fee in (("Pine fee 0.05% per side", 0.0005),
-                       ("Fee 0.40% per side", 0.004)):
-        results[label] = simulate(bars, htf, fee)
+    for label, more in (("MORE TRADES (your setting)", True),
+                        ("Original filters, for comparison", False)):
+        results[label] = simulate(bars, htf, more)
         report(label, results[label])
+        print(f"Trades per week: {len(results[label][1]) * 7 / days:.1f}")
     with open("gwvsa_pepe_results.json", "w") as f:
         json.dump({k: v[1] for k, v in results.items()}, f, indent=2)
