@@ -1,99 +1,72 @@
-"""Months-long PEPE backtest. PAPER ONLY.
+"""Compare exit settings on the same 9 months of PEPE data. PAPER ONLY.
 
-Uses the trading rules in backtest_pepe.py unchanged; only the price data differs.
-Keep both files in the same folder.
+backtest_pepe.py is NOT changed. This file makes a patched copy in memory that
+can switch the trend-flip exit off and records the fees paid on each trade.
+Put it in the same folder as backtest_pepe.py and backtest_history.py.
 """
-import csv
-import io
-import json
-import shutil
-import tempfile
-import urllib.request
-import zipfile
-from collections import defaultdict
-from datetime import datetime, timezone
+import types
+from pathlib import Path
 
-import backtest_pepe as bot
+import backtest_history as hist
 
-QUARTERS = ["2026Q1", "2026Q2", "2026Q3"]
-URL = "https://assets.kraken.com/marketing/institutions/Kraken_OHLCVT_{}.zip"
-
-
-def read_rows(zf, interval):
-    wanted = f"{bot.PAIR}_{interval}.csv"
-    name = next((n for n in zf.namelist() if n.split("/")[-1] == wanted), None)
-    if name is None:
-        raise RuntimeError(f"{wanted} not found in the zip")
-    with zf.open(name) as f:
-        # columns: time, open, high, low, close, volume, trades (no header)
-        for x in csv.reader(io.TextIOWrapper(f, "utf-8")):
-            yield dict(t=int(x[0]), o=float(x[1]), h=float(x[2]), l=float(x[3]),
-                       c=float(x[4]), v=float(x[5]))
+SRC = Path(__file__).with_name("backtest_pepe.py").read_text()
+EDITS = [
+    ("elif trend == -d:", "elif FLIP_EXIT and trend == -d:"),
+    ('exit=price, pnl=round(pnl, 2)',
+     'exit=price, fee=FEE * q * (price + pos["entry"]), pnl=round(pnl, 2)'),
+]
+for old, new in EDITS:
+    if SRC.count(old) != 1:
+        raise RuntimeError(f"backtest_pepe.py changed, cannot patch: {old}")
+    SRC = SRC.replace(old, new)
 
 
-def fill_gaps(rows, interval):
-    """Kraken leaves out candles with no trades; add them as flat, zero volume."""
-    out, step, added = [], interval * 60, 0
-    for t in sorted(rows):
-        while out and out[-1]["t"] + step < t:
-            p = out[-1]["c"]
-            out.append(dict(t=out[-1]["t"] + step, o=p, h=p, l=p, c=p, v=0.0))
-            added += 1
-        out.append(rows[t])
-    print(f"{interval}m candles: {len(out)} ({added} empty ones filled)")
-    return out
+def make_bot(flip_exit, win_usd):
+    mod = types.ModuleType("patched_bot")
+    mod.__dict__["__name__"] = "patched_bot"
+    mod.FLIP_EXIT = flip_exit
+    exec(compile(SRC, "backtest_pepe_patched", "exec"), mod.__dict__)
+    mod.WIN_USD = win_usd
+    return mod
 
 
-def load():
-    data = {bot.INTERVAL: {}, bot.HTF: {}}
-    for quarter in QUARTERS:
-        print(f"Downloading {quarter}...", flush=True)
-        req = urllib.request.Request(URL.format(quarter),
-                                     headers={"User-Agent": "Mozilla/5.0"})
-        with tempfile.TemporaryFile() as tmp:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                shutil.copyfileobj(r, tmp)
-            with zipfile.ZipFile(tmp) as zf:
-                for interval, rows in data.items():
-                    rows.update((b["t"], b) for b in read_rows(zf, interval))
-    return fill_gaps(data[bot.INTERVAL], bot.INTERVAL), fill_gaps(data[bot.HTF], bot.HTF)
-
-
-def date(ts, fmt="%Y-%m-%d"):
-    return datetime.fromtimestamp(ts, timezone.utc).strftime(fmt)
-
-
-def summary(trades):
-    equity = peak = bot.CAPITAL
+def run(bars, htf, flip_exit, win_usd):
+    bot = make_bot(flip_exit, win_usd)
+    equity, trades, *_ = bot.simulate(bars, htf, True)
+    wins = [t["pnl"] for t in trades if t["pnl"] > 0]
+    losses = [-t["pnl"] for t in trades if t["pnl"] <= 0]
+    peak = running = bot.CAPITAL
     drop = 0.0
-    months = defaultdict(list)
     for t in trades:
-        equity += t["pnl"]
-        peak = max(peak, equity)
-        drop = max(drop, peak - equity)
-        months[date(t["time"], "%Y-%m")].append(t["pnl"])
-    print(f"Biggest drop from a high: ${drop:.2f}")
-    for month, pnl in sorted(months.items()):
-        wins = sum(p > 0 for p in pnl)
-        print(f"  {month}: {len(pnl)} trades, {wins} wins, ${sum(pnl):+.2f}")
+        running += t["pnl"]
+        peak = max(peak, running)
+        drop = max(drop, peak - running)
+    reasons = {}
+    for t in trades:
+        reasons[t["reason"]] = reasons.get(t["reason"], 0) + 1
+    return dict(
+        flip="on" if flip_exit else "off", win=win_usd, n=len(trades),
+        wins=len(wins), end=equity,
+        pf=sum(wins) / sum(losses) if sum(losses) else float("inf"),
+        fees=sum(t["fee"] for t in trades), drop=drop, reasons=reasons)
 
 
 def main():
-    bars, htf = load()
-    days = max(len(bars) - bot.WARMUP, 1) * bot.INTERVAL / 1440
-    print(f"{bot.PAIR} {date(bars[0]['t'])} to {date(bars[-1]['t'])} | "
-          f"days tested: {days:.0f}")
-    results = {}
-    for label, more in (("MORE TRADES (your setting)", True),
-                        ("Original filters, for comparison", False)):
-        result = bot.simulate(bars, htf, more)
-        bot.report(label, result)
-        trades = result[1]
-        print(f"Trades per week: {len(trades) * 7 / days:.1f}")
-        summary(trades)
-        results[label] = trades
-    with open("gwvsa_pepe_results.json", "w") as f:
-        json.dump(results, f, indent=2)
+    bars, htf = hist.load()
+    print()
+    print("flip exit | target | trades | wins | win% | end $ | profit factor | fees $ | worst drop $")
+    rows = []
+    for flip in (True, False):
+        for win in (30.0, 45.0, 80.0):
+            r = run(bars, htf, flip, win)
+            rows.append(r)
+            pct = 100 * r["wins"] / r["n"] if r["n"] else 0
+            print(f"{r['flip']:>9} | ${r['win']:<5.0f} | {r['n']:>6} | {r['wins']:>4} | "
+                  f"{pct:>3.0f}% | {r['end']:>7.2f} | {r['pf']:>13.2f} | "
+                  f"{r['fees']:>7.2f} | {r['drop']:>6.2f}")
+    print("\nHow trades ended:")
+    for r in rows:
+        print(f"  flip {r['flip']}, target ${r['win']:.0f}: {r['reasons']}")
 
 
 if __name__ == "__main__":
